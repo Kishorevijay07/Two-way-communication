@@ -2,6 +2,7 @@ import {createClient} from '@supabase/supabase-js';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {parseBackup} from './storage.js';
+import {formats,prefix,attachment,FileMessage,Sticker,StickerMenu} from './Media.jsx';
 import EmojiMenu from './EmojiMenu.jsx';
 import './style.css';
 
@@ -77,6 +78,20 @@ function Chat({user}){
     working(true);
     try{const {error}=await db.from('chat_messages').insert({kind,body:media||text});if(error)throw error;if(kind==='text')write('');pick('');}catch(e){tell(e.message);}finally{working(false);}
   }
+  async function uploadFile(type,file){
+    if(!file||busy)return;
+    if(!formats[type].includes(file.type)||file.size>25*1024*1024){tell('Choose a supported '+type.toLowerCase()+' file up to 25 MB.');return;}
+    working(true);
+    const path=user.id+'/'+crypto.randomUUID();
+    try{
+      const {error}=await db.storage.from('chat-media').upload(path,file,{contentType:file.type});
+      if(error)throw error;
+      const body=prefix+JSON.stringify({type,path,name:file.name});
+      const result=await db.from('chat_messages').insert({kind:'text',body});
+      if(result.error)throw result.error;
+      tell('');
+    }catch(e){tell('Attachment could not be sent. '+e.message);}finally{working(false);}
+  }
   async function importFile(file){
     if(!file)return;
     try{
@@ -99,10 +114,10 @@ function Chat({user}){
   return <main className="workspace"><section className="chat"><header><div><h1>Between Us</h1><p aria-live="polite">{name}</p></div><div><button onClick={async()=>{const {error}=await db.auth.signOut({scope:"local"});if(error)tell(error.message);}}>Log out</button> <button onClick={exportFile}>Export JSON</button> <button onClick={()=>backup.current.click()}>Import JSON</button></div></header>
   {notice&&<div role="status" className="toast">{notice}<button onClick={()=>tell('')}>Dismiss</button></div>}
   <input className="search-box" aria-label="Search history" placeholder="Search shared history" value={query} onChange={e=>search(e.target.value)}/>
-  <div className="message-list">{messages.filter(m=>(m.text||'GIF').toLowerCase().includes(query.toLowerCase())).map(m=><article key={m.id} className={'message '+(m.outgoing?'own':'theirs')}><div className="sender-name">{m.senderName||'Saved message'}</div><div className={'bubble '+(m.kind==='sticker'?'sticker-bubble':'')}>{m.kind==='gif'?<img className="gif-message" alt="Shared GIF" src={m.media}/>:m.text}</div><small>{new Date(m.createdAt).toLocaleString()}</small></article>)}<div ref={bottom}/></div>
-  <footer><div className="media-tools">{['Emoji','Stickers'].map(p=><button key={p} disabled={!online} onClick={()=>pick(picker===p?'':p)}>{p}</button>)}<button disabled={!online} onClick={()=>gif.current.click()}>Upload GIF</button></div>
+  <div className="message-list">{messages.filter(m=>(m.text||'GIF').toLowerCase().includes(query.toLowerCase())).map(m=><article key={m.id} className={'message '+(m.outgoing?'own':'theirs')}><div className="sender-name">{m.senderName||'Saved message'}</div><div className={'bubble '+(m.kind==='sticker'?'sticker-bubble':'')}>{m.kind==='gif'?<img className="gif-message" alt="Shared GIF" src={m.media}/>:m.kind==='sticker'?<Sticker text={m.text}/>:attachment(m.text)?<FileMessage db={db} file={attachment(m.text)}/>:m.text}</div><small>{new Date(m.createdAt).toLocaleString()}</small></article>)}<div ref={bottom}/></div>
+  <footer><div className="media-tools">{['Emoji','Stickers'].map(p=><button key={p} disabled={!online} onClick={()=>pick(picker===p?'':p)}>{p}</button>)}<button disabled={!online} onClick={()=>gif.current.click()}>Upload GIF</button>{Object.entries(formats).map(([type,types])=><label key={type} className="file-choice">{type}<input type="file" aria-label={'Send '+type} disabled={!online||busy} accept={types.join(',')} onChange={e=>{uploadFile(type,e.target.files[0]);e.target.value='';}}/></label>)}</div>
   {picker==='Emoji'&&online&&<EmojiMenu onSelect={emoji=>write(current=>current.length+emoji.length<=10000?current+emoji:current)}/>}
-  {picker==='Stickers'&&online&&<div className="media-picker">{['🥳','🤗','💖','🐻','🌈','💐'].map(x=><button key={x} onClick={()=>send(x,'sticker')}>{x}</button>)}</div>}
+  {picker==='Stickers'&&online&&<StickerMenu onSend={send} busy={busy}/>}
   <form className="composer" onSubmit={e=>{e.preventDefault();send(draft.trim());}}><textarea aria-label="Message" placeholder={online?'Write a message…':'Connect to send messages'} disabled={!online} maxLength={10000} value={draft} onChange={e=>write(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();send(draft.trim());}}}/><button className="primary" disabled={!online||!draft.trim()}>Send</button></form></footer>
   <input hidden type="file" ref={backup} accept=".json" onChange={e=>{importFile(e.target.files[0]);e.target.value='';}}/><input hidden type="file" ref={gif} accept="image/gif" onChange={e=>{sendGif(e.target.files[0]);e.target.value='';}}/></section></main>;
 }
