@@ -18,6 +18,8 @@ If you used the old single-user version, your previous messages remain in that b
 
 ## Production deployment
 
+The `dist` folder alone is only the frontend. A static host such as a Vercel static deployment will return `404` for `/api/login` and cannot run this app's WebSocket server. Deploy the Node process (`npm start`) on a persistent host and point the browser to that host, or configure the static frontend host to proxy both `/api/*` and `/ws` to the Node host. The latter needs same-origin cookie and WebSocket support. A missing `/api/login` route is a deployment configuration issue, not a wrong password.
+
 ```powershell
 npm run build
 npm start
@@ -28,3 +30,8 @@ Use a persistent Node host behind HTTPS with WebSocket upgrades. Set `NODE_ENV=p
 The server stores every new message before broadcasting it. On login and reconnect, the app fetches the full shared history, so offline users catch up. The server assigns sender identity from the authenticated session and timestamp from its own clock. JSON import merges by message ID and attributes imported messages to the importing user. There is no self-registration, and messages are limited to the two configured accounts.
 
 `npm test` checks authentication, WebSocket delivery, stored history, offline catch-up, import, and origin protection. `npm run build` checks the production bundle.
+
+## Emoji, stickers and GIFs
+
+Use the emoji picker to add emoji to text, send a built-in sticker, or upload a GIF smaller than 1 MB. GIF bytes are embedded in the shared JSON history, so large numbers of GIFs increase the data file and backup size. The server accepts only GIF uploads for animated images. JSON export includes stickers and GIFs.
+

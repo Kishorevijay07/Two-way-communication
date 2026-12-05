@@ -4,6 +4,7 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { loadMessages, allMessages, addMessage, importMessages } from './messages.js';
+import { validMessage } from './message-format.js';
 
 try { process.loadEnvFile(); } catch (e) { if (e.code !== 'ENOENT') throw e; }
 let users;
@@ -12,7 +13,7 @@ if (!users?.me?.hash || !users?.friend?.hash) throw new Error('Run npm run setup
 await loadMessages();
 const sessions = new Map(), attempts = new Map();
 const ttl = 12 * 60 * 60 * 1000;
-const wss = new WebSocketServer({ noServer: true, maxPayload: 20000 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 1_500_000 });
 const token = req => /(?:^|;\s*)session=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
 const identity = req => { const session = sessions.get(token(req)); return session?.expires > Date.now() ? session.user : null; };
 const originOK = req => { try { return new URL(req.headers.origin).host === req.headers.host; } catch { return false; } };
@@ -22,7 +23,7 @@ const readBody = async (req, limit = 4096) => { let body = ''; for await (const 
 const broadcast = event => { const data = JSON.stringify(event); for (const client of wss.clients) if (client.readyState === WebSocket.OPEN && sessions.get(client.session)?.expires > Date.now()) client.send(data); };
 const server = http.createServer(async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self'; img-src 'self' blob:; frame-ancestors 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'");
   try {
     const user = identity(req);
     if (req.url === '/api/session' && req.method === 'GET') return json(res, user ? 200 : 401, { user: user ? { id: user, name: users[user].name } : null });
@@ -48,8 +49,8 @@ const server = http.createServer(async (req, res) => {
       if (!originOK(req)) return json(res, 403, { error: 'Invalid origin' });
       if (!user) return json(res, 401, { error: 'Log in first' });
       const { messages } = await readBody(req, 20 * 1024 * 1024);
-      if (!Array.isArray(messages) || messages.length > 50000 || messages.some(m => !m || !/^[\w-]{1,80}$/.test(m.id || '') || typeof m.text !== 'string' || !m.text.trim() || m.text.length > 10000 || !Number.isFinite(Date.parse(m.createdAt)))) return json(res, 400, { error: 'Invalid backup' });
-      const imported = await importMessages(messages.map(m => ({ id: m.id, text: m.text, createdAt: new Date(m.createdAt).toISOString(), sender: user, senderName: users[user].name })));
+      if (!Array.isArray(messages) || messages.length > 50000 || messages.some(m => !validMessage(m) || !Number.isFinite(Date.parse(m.createdAt)))) return json(res, 400, { error: 'Invalid backup' });
+      const imported = await importMessages(messages.map(m => ({ id: m.id, kind: m.kind || 'text', text: m.text, ...(m.kind === 'gif' ? { media: m.media } : {}), createdAt: new Date(m.createdAt).toISOString(), sender: user, senderName: users[user].name })));
       if (imported.length) broadcast({ type: 'sync' });
       return json(res, 200, { imported: imported.length });
     }
@@ -70,8 +71,8 @@ wss.on('connection', ws => ws.on('message', async raw => {
   if (!user || sessions.get(ws.session).expires <= Date.now()) return ws.close(4001, 'Session expired');
   try {
     const m = JSON.parse(raw);
-    if (m.type !== 'message' || typeof m.id !== 'string' || !/^[\w-]{1,80}$/.test(m.id) || typeof m.text !== 'string' || !m.text.trim() || m.text.length > 10000) return;
-    const { message, created } = await addMessage({ id: m.id, text: m.text.trim(), createdAt: new Date().toISOString(), sender: user, senderName: users[user].name });
+    if (m.type !== 'message' || !validMessage(m)) return;
+    const { message, created } = await addMessage({ id: m.id, kind: m.kind || 'text', text: m.text.trim(), ...(m.kind === 'gif' ? { media: m.media } : {}), createdAt: new Date().toISOString(), sender: user, senderName: users[user].name });
     if (created) broadcast({ type: 'message', message }); else ws.send(JSON.stringify({ type: 'message', message }));
   } catch { ws.send(JSON.stringify({ type: 'error', error: 'Message could not be saved.' })); }
 }));
