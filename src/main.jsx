@@ -1,41 +1,59 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { createRoot } from 'react-dom/client';
-import { getMessages, clearMessages, parseBackup } from './storage';
+import React,{useEffect,useRef,useState} from 'react';
+import {createRoot} from 'react-dom/client';
+import {getMessages,saveMessages,parseBackup} from './storage.js';
+import {peerSession} from './peer.js';
 import './style.css';
-const EMOJI = ['😀','😂','🥰','😍','😊','🥺','😎','😭','😅','😮','❤️','💚','💕','👍','👏','🎉','✨','🔥','🙏','👋'];
-const STICKERS = ['🥳','🤗','🫶','💖','🌸','🐻','🐱','🦋','🌈','🎂','☕','💐'];
 
-function App() {
-  const [user, setUser] = useState(null), [loading, setLoading] = useState(true), [account, setAccount] = useState('me'), [password, setPassword] = useState('');
-  const [messages, setMessages] = useState([]), [draft, setDraft] = useState(''), [query, setQuery] = useState(''), [connection, setConnection] = useState('Connecting');
-  const [notice, setNotice] = useState(''), [busy, setBusy] = useState(false), [picker, setPicker] = useState(null);
-  const socket = useRef(null), bottom = useRef(null), upload = useRef(null), gifUpload = useRef(null), pending = useRef(new Map());
-  const refresh = async () => { const r = await fetch('/api/messages'); if (r.status === 401) { setUser(null); return; } if (!r.ok) throw Error('Could not load messages.'); const data = await r.json(); setMessages(data.messages); };
-  useEffect(() => { fetch('/api/session').then(async r => { if (r.ok) setUser((await r.json()).user); }).catch(() => setNotice('Cannot reach the server.')).finally(() => setLoading(false)); }, []);
-  useEffect(() => {
-    if (!user) { setMessages([]); return; }
-    let stopped = false, retry;
-    const connect = () => {
-      if (stopped) return;
-      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`); socket.current = ws;
-      ws.onopen = () => { setConnection('Connected'); refresh().catch(e => setNotice(e.message)); for (const m of pending.current.values()) ws.send(JSON.stringify({ type: 'message', ...m })); };
-      ws.onmessage = e => { const event = JSON.parse(e.data); if (event.type === 'message') { pending.current.delete(event.message.id); setMessages(previous => previous.some(m => m.id === event.message.id) ? previous : [...previous, event.message]); } else if (event.type === 'sync') refresh().catch(err => setNotice(err.message)); else if (event.type === 'error') setNotice(event.error); };
-      ws.onclose = async e => { if (stopped) return; setConnection('Reconnecting'); if (e.code === 4001) { setUser(null); setNotice('Your session ended. Log in again.'); return; } try { if ((await fetch('/api/session')).status === 401) { setUser(null); return; } } catch {} retry = setTimeout(connect, 2500); };
-    };
-    connect(); return () => { stopped = true; clearTimeout(retry); socket.current?.close(); };
-  }, [user?.id]);
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length]);
-  async function login(e) { e.preventDefault(); setBusy(true); setNotice(''); try { const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ user: account, password }) }); if (r.status === 404) throw Error('Chat server is not available at this address. Start the Node server or connect /api and /ws to it.'); if (!r.headers.get('content-type')?.includes('application/json')) throw Error('This address is serving the page without the chat API. Check the deployment routes.'); const result = await r.json(); if (!r.ok) throw Error(result.error || 'Could not log in.'); setPassword(''); setUser(result.user); } catch (e) { setNotice(e.message); } finally { setBusy(false); } }
-  function sendMessage(kind, text, media) { const m = { id: crypto.randomUUID(), kind, text, ...(media ? { media } : {}) }; pending.current.set(m.id, m); if (socket.current?.readyState === WebSocket.OPEN) socket.current.send(JSON.stringify({ type: 'message', ...m })); else setNotice('Connection lost. Your message will send when it returns; keep this tab open.'); }
-  function send(e) { e?.preventDefault(); if (!draft.trim() || busy) return; sendMessage('text', draft.trim()); setDraft(''); }
-  async function sendGif(e) { const file = e.target.files?.[0]; e.target.value = ''; if (!file) return; if (file.type !== 'image/gif' || file.size > 1_000_000) return setNotice('Choose a GIF smaller than 1 MB.'); try { const bytes = new Uint8Array(await file.arrayBuffer()); if (bytes[0] !== 71 || bytes[1] !== 73 || bytes[2] !== 70 || bytes[3] !== 56 || ![55,57].includes(bytes[4]) || bytes[5] !== 97) throw Error('That file is not a valid GIF.'); const reader = new FileReader(); reader.onload = () => sendMessage('gif', '', reader.result); reader.onerror = () => setNotice('Could not read the GIF.'); reader.readAsDataURL(file); } catch (error) { setNotice(error.message); } }
-  async function logout() { try { await fetch('/api/logout', { method: 'POST' }); setUser(null); pending.current.clear(); } catch { setNotice('Could not log out.'); } }
-  function exportJSON() { const url = URL.createObjectURL(new Blob([JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), messages }, null, 2)], { type: 'application/json' })); const a = document.createElement('a'); a.href = url; a.download = `conversation-${new Date().toISOString().slice(0, 10)}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
-  async function importJSON(e) { const file = e.target.files?.[0]; e.target.value = ''; if (!file) return; try { if (file.size > 20 * 1024 * 1024) throw Error('Backup must be smaller than 20 MB.'); const parsed = JSON.parse(await file.text()); const items = parseBackup(parsed); const r = await fetch('/api/messages/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: items }) }); const result = await r.json(); if (!r.ok) throw Error(result.error); await refresh(); setNotice(`Imported ${result.imported} messages into the shared conversation. Imported messages are attributed to you.`); } catch (error) { setNotice(error.message); } }
-  async function oldBrowserImport() { try { const items = await getMessages(); if (!items.length) return setNotice('No old browser messages found.'); const r = await fetch('/api/messages/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: parseBackup(items) }) }); const result = await r.json(); if (!r.ok) throw Error(result.error); await refresh(); setNotice(`Moved ${result.imported} old messages to the shared conversation. They are attributed to you.`); } catch (error) { setNotice(error.message); } }
-  const visible = messages.filter(m => (m.text || (m.kind === 'gif' ? 'gif' : '')).toLowerCase().includes(query.toLowerCase()));
-  if (loading) return <main className="loading">Opening conversation…</main>;
-  if (!user) return <main className="login"><section className="intro"><div className="brand"><span className="logo">✦</span> Between Us</div><div><span className="eyebrow">A SPACE FOR TWO</span><h1>Every little<br/>conversation.</h1><p>Your shared place to talk, whether you’re both here or catching up later.</p></div><span className="intro-footer">PRIVATE CONVERSATION.</span></section><section className="login-side"><form className="login-card" onSubmit={login}><span className="lock-icon">◇</span><h2>Welcome back.</h2><p>Choose your account and enter your password.</p><label htmlFor="account">Your account</label><select id="account" value={account} onChange={e => setAccount(e.target.value)}><option value="me">Me</option><option value="friend">Friend</option></select><label htmlFor="password">Password</label><input id="password" type="password" autoComplete="current-password" required value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password"/><button className="primary" disabled={busy}>{busy ? 'Signing in…' : 'Open conversation'}</button>{notice && <p role="alert" className="notice">{notice}</p>}</form></section></main>;
-  return <main className="workspace"><aside><div className="brand"><span className="logo">✦</span> Between Us</div><span className="eyebrow">SHARED SPACE</span><div className="nav-current"><span>▤ &nbsp; Conversation</span><span className="count">{messages.length}</span></div><div className="sidebar-bottom"><div className="storage-card"><span className="eyebrow">CONVERSATION BACKUP</span><h3>Your messages, kept.</h3><p>Shared history is saved on the server. Export a copy whenever you like.</p><button onClick={exportJSON}>Export JSON <span>↧</span></button><button onClick={() => upload.current.click()}>Import JSON <span>↥</span></button><button onClick={oldBrowserImport}>Move old browser messages</button></div><button className="lock-button" onClick={logout}>◇ &nbsp; Log out ({user.name})</button></div></aside><section className="chat"><header><div><div className="heading-line"><h1>Conversation</h1><span className={`connection ${connection === 'Connected' ? 'online' : ''}`}>● {connection}</span></div><p>You and your friend · Signed in as {user.name}</p></div></header><div className="toolbar"><label className="search"><span>⌕</span><input aria-label="Search messages" placeholder="Search your conversation…" value={query} onChange={e => setQuery(e.target.value)}/></label><span>{visible.length} {visible.length === 1 ? 'message' : 'messages'}</span></div>{notice && <div role="status" className="toast">{notice}<button aria-label="Dismiss notification" onClick={() => setNotice('')}>×</button></div>}<div className="message-list">{!visible.length ? <div className="empty"><div className="empty-icon">✎</div><h2>{query ? 'No matching messages.' : 'Start the conversation.'}</h2><p>{query ? 'Try a different search.' : 'Your messages will be here whenever either of you returns.'}</p></div> : visible.map((m, i) => <React.Fragment key={m.id}>{(i === 0 || new Date(visible[i-1].createdAt).toDateString() !== new Date(m.createdAt).toDateString()) && <div className="date-separator">{new Date(m.createdAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })}</div>}<article className={`message ${m.sender === user.id ? 'own' : 'theirs'}`}><div className="sender-name">{m.senderName}</div><div className={`bubble ${m.kind === 'sticker' ? 'sticker-bubble' : ''}`}>{m.kind === 'gif' ? <img className="gif-message" src={m.media} alt="Animated GIF" loading="lazy"/> : m.text}</div><div className="message-meta"><time dateTime={m.createdAt}>{new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time></div></article></React.Fragment>)}<div ref={bottom}/></div><footer><div className="media-tools"><button type="button" onClick={() => setPicker(picker === 'emoji' ? null : 'emoji')} aria-expanded={picker === 'emoji'}>😀 Emoji</button><button type="button" onClick={() => setPicker(picker === 'sticker' ? null : 'sticker')} aria-expanded={picker === 'sticker'}>✨ Stickers</button><button type="button" onClick={() => gifUpload.current.click()}>GIF upload</button></div>{picker && <div className="media-picker" aria-label={picker === 'emoji' ? 'Choose emoji' : 'Choose sticker'}>{(picker === 'emoji' ? EMOJI : STICKERS).map(item => <button type="button" key={item} aria-label={item} onClick={() => { if (picker === 'emoji') setDraft(draft + item); else sendMessage('sticker', item); setPicker(null); }}>{item}</button>)}</div>}<form className="composer" onSubmit={send}><textarea aria-label="Message" placeholder="Write a message…" maxLength={10000} value={draft} onChange={e => setDraft(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); } }}/><button className="primary" disabled={!draft.trim() || busy}>Send</button></form><div className="composer-hint"><span>Enter to send · Shift + Enter for a new line</span><span>Shared history saved on server</span></div></footer></section><input hidden ref={gifUpload} type="file" accept="image/gif,.gif" onChange={sendGif}/><input hidden ref={upload} type="file" accept=".json,application/json" onChange={importJSON}/></main>;
+function App(){
+  const [name,setName]=useState(()=>localStorage.getItem('chat-name')||'');
+  const [mode,setMode]=useState(''), [input,setInput]=useState(''), [output,setOutput]=useState('');
+  const [state,status]=useState('Offline'), [busy,working]=useState(false), [notice,tell]=useState('');
+  const [messages,setMessages]=useState([]), [draft,write]=useState(''), [query,search]=useState(''), [picker,pick]=useState('');
+  const peer=useRef(null), backup=useRef(null), gif=useRef(null), bottom=useRef(null);
+  async function reload(){setMessages((await getMessages()).sort((a,b)=>a.createdAt.localeCompare(b.createdAt)));}
+  useEffect(()=>{reload().catch(()=>tell('Browser storage is unavailable.'));return ()=>peer.current?.close();},[]);
+  useEffect(()=>{bottom.current?.scrollIntoView();},[messages.length]);
+  async function store(m){await saveMessages([m]);await reload();}
+  function reset(){peer.current?.close();peer.current=null;setInput('');setOutput('');setMode('');status('Offline');tell('');}
+  async function connect(action){
+    if(!name.trim()) {tell('Enter your display name first.');return;}
+    working(true);tell('');
+    try{
+      localStorage.setItem('chat-name',name.trim());
+      if(action==='accept'){await peer.current.accept(input);setMode('waiting');setInput('');}
+      else{
+        peer.current?.close();
+        peer.current=peerSession(status,m=>store(m).catch(()=>tell('Could not save the incoming message.')));
+        const code=action==='invite'?await peer.current.invite():await peer.current.join(input);
+        setOutput(code);setInput('');setMode(action==='invite'?'host':'guest');
+      }
+    }catch(e){tell(e.message);}finally{working(false);}
+  }
+  async function send(text,kind='text',media){
+    if(!text.trim() && !media)return;
+    const m={id:crypto.randomUUID(),createdAt:new Date().toISOString(),senderName:name.trim(),text,kind,...(media?{media}:{})};
+    try{peer.current.send(m);if(kind==='text')write('');pick('');await store({...m,outgoing:true});}catch(e){tell(e.message);}
+  }
+  async function importFile(file){
+    if(!file)return;
+    try{const items=parseBackup(JSON.parse(await file.text()));const known=new Set((await getMessages()).map(m=>m.id));await saveMessages(items.filter(m=>!known.has(m.id)));await reload();tell('Backup imported into this browser.');}catch(e){tell(e.message);}
+  }
+  function exportFile(){const url=URL.createObjectURL(new Blob([JSON.stringify({version:3,messages},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='between-us.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  async function sendGif(file){if(!file)return;if(file.type!=='image/gif'||file.size>1000000){tell('Choose a GIF up to 1 MB.');return;}const reader=new FileReader();reader.onload=()=>send('','gif',reader.result);reader.onerror=()=>tell('Could not read the GIF.');reader.readAsDataURL(file);}
+  const online=state==='Connected';
+  return <main className="workspace"><section className="chat"><header><div><h1>Between Us</h1><p aria-live="polite">{state}</p></div><div><button onClick={exportFile}>Export JSON</button> <button onClick={()=>backup.current.click()}>Import JSON</button></div></header>
+  {!online?<section className="pair"><label>Display name <input value={name} maxLength={40} onChange={e=>setName(e.target.value)}/></label>
+  {!mode&&<><button disabled={busy} onClick={()=>connect('invite')}>Create invite</button><button disabled={busy} onClick={()=>setMode('join')}>Join with invite</button></>}
+  {output&&mode!=='waiting'&&<label>Send this {mode==='host'?'invite':'reply'} code privately to your friend<textarea readOnly value={output} onFocus={e=>e.target.select()}/><button onClick={()=>navigator.clipboard.writeText(output).catch(()=>tell('Select the code and copy it manually.'))}>Copy code</button></label>}
+  {['host','join'].includes(mode)&&<label>Paste your friend’s {mode==='host'?'reply':'invite'} code<textarea value={input} onChange={e=>setInput(e.target.value)}/><button disabled={busy||!input.trim()} onClick={()=>connect(mode==='host'?'accept':'join')}>{mode==='host'?'Connect':'Create reply'}</button></label>}
+  {busy&&<span>Preparing connection…</span>}{['guest','waiting'].includes(mode)&&<span>Keep both tabs open. If connection fails, start again or try another network.</span>}
+  {mode&&<button disabled={busy} onClick={reset}>Start again</button>}</section>:<div className="toolbar"><span>Chatting as {name}</span><button onClick={reset}>Disconnect</button></div>}
+  {notice&&<div role="status" className="toast">{notice}<button onClick={()=>tell('')}>Dismiss</button></div>}
+  <input className="search-box" aria-label="Search history" placeholder="Search local history" value={query} onChange={e=>search(e.target.value)}/>
+  <div className="message-list">{messages.filter(m=>(m.text||'GIF').toLowerCase().includes(query.toLowerCase())).map(m=><article key={m.id} className={'message '+(m.outgoing?'own':'theirs')}><div className="sender-name">{m.senderName||'Saved message'}</div><div className={'bubble '+(m.kind==='sticker'?'sticker-bubble':'')}>{m.kind==='gif'?<img className="gif-message" alt="Shared GIF" src={m.media}/>:m.text}</div><small>{new Date(m.createdAt).toLocaleString()}</small></article>)}<div ref={bottom}/></div>
+  <footer><div className="media-tools">{['Emoji','Stickers'].map(p=><button key={p} disabled={!online} onClick={()=>pick(picker===p?'':p)}>{p}</button>)}<button disabled={!online} onClick={()=>gif.current.click()}>Upload GIF</button></div>
+  {picker&&online&&<div className="media-picker">{(picker==='Emoji'?['😀','😂','❤️','👍','🎉','👋']:['🥳','🤗','💖','🐻','🌈','💐']).map(x=><button key={x} onClick={()=>picker==='Emoji'?write((draft+x).slice(0,10000)):send(x,'sticker')}>{x}</button>)}</div>}
+  <form className="composer" onSubmit={e=>{e.preventDefault();send(draft.trim());}}><textarea aria-label="Message" placeholder={online?'Write a message…':'Connect to send messages'} disabled={!online} maxLength={10000} value={draft} onChange={e=>write(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();send(draft.trim());}}}/><button className="primary" disabled={!online||!draft.trim()}>Send</button></form></footer>
+  <input hidden type="file" ref={backup} accept=".json" onChange={e=>{importFile(e.target.files[0]);e.target.value='';}}/><input hidden type="file" ref={gif} accept="image/gif" onChange={e=>{sendGif(e.target.files[0]);e.target.value='';}}/></section></main>;
 }
 createRoot(document.getElementById('root')).render(<App/>);
