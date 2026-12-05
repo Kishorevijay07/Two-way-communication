@@ -1,55 +1,103 @@
+import {createClient} from '@supabase/supabase-js';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import {getMessages,saveMessages,parseBackup} from './storage.js';
-import {peerSession} from './peer.js';
+import {parseBackup} from './storage.js';
 import './style.css';
 
+const url=import.meta.env.VITE_SUPABASE_URL, key=import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+const db=url&&key?createClient(url,key):null;
+
 function App(){
-  const [name,setName]=useState(()=>localStorage.getItem('chat-name')||'');
-  const [mode,setMode]=useState(''), [input,setInput]=useState(''), [output,setOutput]=useState('');
-  const [state,status]=useState('Offline'), [busy,working]=useState(false), [notice,tell]=useState('');
-  const [messages,setMessages]=useState([]), [draft,write]=useState(''), [query,search]=useState(''), [picker,pick]=useState('');
-  const peer=useRef(null), backup=useRef(null), gif=useRef(null), bottom=useRef(null);
-  async function reload(){setMessages((await getMessages()).sort((a,b)=>a.createdAt.localeCompare(b.createdAt)));}
-  useEffect(()=>{reload().catch(()=>tell('Browser storage is unavailable.'));return ()=>peer.current?.close();},[]);
-  useEffect(()=>{bottom.current?.scrollIntoView();},[messages.length]);
-  async function store(m){await saveMessages([m]);await reload();}
-  function reset(){peer.current?.close();peer.current=null;setInput('');setOutput('');setMode('');status('Offline');tell('');}
-  async function connect(action){
-    if(!name.trim()) {tell('Enter your display name first.');return;}
-    working(true);tell('');
-    try{
-      localStorage.setItem('chat-name',name.trim());
-      if(action==='accept'){await peer.current.accept(input);setMode('waiting');setInput('');}
-      else{
-        peer.current?.close();
-        peer.current=peerSession(status,m=>store(m).catch(()=>tell('Could not save the incoming message.')));
-        const code=action==='invite'?await peer.current.invite():await peer.current.join(input);
-        setOutput(code);setInput('');setMode(action==='invite'?'host':'guest');
-      }
+  const [account,select]=useState('kiss'),[password,setPassword]=useState(''),[user,setUser]=useState(null);
+  const [busy,working]=useState(false),[notice,tell]=useState('');
+  useEffect(()=>{
+    if(!db)return;
+    const {data}=db.auth.onAuthStateChange((_event,session)=>setUser(session?.user||null));
+    return ()=>data.subscription.unsubscribe();
+  },[]);
+  async function login(e){
+    e.preventDefault();working(true);tell('');
+    try {
+      if(!db)throw Error('Managed login has not been configured for this deployment.');
+      const {error}=await db.auth.signInWithPassword({email:account+'@between-us.invalid',password});
+      if(error)throw error;
+      setPassword('');
     }catch(e){tell(e.message);}finally{working(false);}
   }
+  if(user)return <Chat key={user.id} user={user}/>;
+  return <main className="login-side"><form className="login-card" onSubmit={login}><h1>Between Us</h1><label>Account<select value={account} onChange={e=>select(e.target.value)}><option>kiss</option><option>divi</option></select></label><label>Password<input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required/></label><button className="primary" disabled={busy}>Log in</button><p role="alert">{notice}</p></form></main>;
+}
+function Chat({user}){
+  const [name,setName]=useState(''),[messages,setMessages]=useState([]),[draft,write]=useState(''),[query,search]=useState(''),[picker,pick]=useState('');
+  const [busy,working]=useState(false),[notice,tell]=useState('');
+  const backup=useRef(null),gif=useRef(null),bottom=useRef(null);
+  useEffect(()=>{
+    let active=true,channel,timer;
+    async function open(){
+      const {data:member,error}=await db.from('chat_members').select('name').eq('id',user.id).single();
+      if(!active)return;
+      if(error){tell('This account cannot access the conversation.');return;}
+      setName(member.name);
+      const rows=new Map();
+      function merge(batch){
+        if(!active)return;
+        for(const r of batch){
+          const own=r.sender===user.id;
+          rows.set(r.id,{id:r.id,kind:r.kind,createdAt:r.created_at,text:r.kind==='gif'?'':r.body,media:r.kind==='gif'?r.body:undefined,outgoing:own,senderName:own?member.name:(member.name==='kiss'?'divi':'kiss')});
+        }
+        setMessages([...rows.values()].sort((a,b)=>a.createdAt.localeCompare(b.createdAt)));
+      }
+      let cursor,reading=false;
+      async function catchUp(){
+        if(reading)return;
+        reading=true;
+        try{
+          while(active){
+            let q=db.from('chat_messages').select('*').order('created_at').order('id').limit(100);
+            if(cursor)q=q.or('created_at.gt.'+cursor.created_at+',and(created_at.eq.'+cursor.created_at+',id.gt.'+cursor.id+')');
+            const {data,error}=await q;
+            if(error)throw error;
+            merge(data);
+            if(data.length)cursor=data.at(-1);
+            if(data.length<100)break;
+          }
+        }catch(e){if(active)tell(e.message);}finally{reading=false;}
+      }
+      channel=db.channel('conversation').on('postgres_changes',{event:'INSERT',schema:'public',table:'chat_messages'},e=>merge([e.new])).subscribe(status=>{if(status==='SUBSCRIBED')catchUp();});
+      catchUp();timer=setInterval(catchUp,5000);
+    }
+    open().catch(e=>active&&tell(e.message));
+    return ()=>{active=false;clearInterval(timer);if(channel)db.removeChannel(channel);};
+  },[user.id]);
+  useEffect(()=>{bottom.current?.scrollIntoView();},[messages.length]);
+  const online=!!name;
   async function send(text,kind='text',media){
-    if(!text.trim() && !media)return;
-    const m={id:crypto.randomUUID(),createdAt:new Date().toISOString(),senderName:name.trim(),text,kind,...(media?{media}:{})};
-    try{peer.current.send(m);if(kind==='text')write('');pick('');await store({...m,outgoing:true});}catch(e){tell(e.message);}
+    if(!online||busy||(!text.trim()&&!media))return;
+    working(true);
+    try{const {error}=await db.from('chat_messages').insert({kind,body:media||text});if(error)throw error;if(kind==='text')write('');pick('');}catch(e){tell(e.message);}finally{working(false);}
   }
   async function importFile(file){
     if(!file)return;
-    try{const items=parseBackup(JSON.parse(await file.text()));const known=new Set((await getMessages()).map(m=>m.id));await saveMessages(items.filter(m=>!known.has(m.id)));await reload();tell('Backup imported into this browser.');}catch(e){tell(e.message);}
+    try{
+      const items=parseBackup(JSON.parse(await file.text()));
+      const known=new Set(messages.map(m=>m.id));
+      const fresh=items.filter(m=>!known.has(m.id));
+      if(!confirm('Share '+fresh.length+' imported messages as '+name+'?'))return;
+      for(const m of fresh){
+        const row={kind:m.kind,body:m.media||m.text};
+        if(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(m.id))row.id=m.id;
+        const {error}=await db.from('chat_messages').insert(row);
+        if(error&&error.code!=='23505')throw error;
+      }
+      tell('Import complete.');
+    }catch(e){tell(e.message);}
   }
   function exportFile(){const url=URL.createObjectURL(new Blob([JSON.stringify({version:3,messages},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='between-us.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
   async function sendGif(file){if(!file)return;if(file.type!=='image/gif'||file.size>1000000){tell('Choose a GIF up to 1 MB.');return;}const reader=new FileReader();reader.onload=()=>send('','gif',reader.result);reader.onerror=()=>tell('Could not read the GIF.');reader.readAsDataURL(file);}
-  const online=state==='Connected';
-  return <main className="workspace"><section className="chat"><header><div><h1>Between Us</h1><p aria-live="polite">{state}</p></div><div><button onClick={exportFile}>Export JSON</button> <button onClick={()=>backup.current.click()}>Import JSON</button></div></header>
-  {!online?<section className="pair"><label>Display name <input value={name} maxLength={40} onChange={e=>setName(e.target.value)}/></label>
-  {!mode&&<><button disabled={busy} onClick={()=>connect('invite')}>Create invite</button><button disabled={busy} onClick={()=>setMode('join')}>Join with invite</button></>}
-  {output&&mode!=='waiting'&&<label>Send this {mode==='host'?'invite':'reply'} code privately to your friend<textarea readOnly value={output} onFocus={e=>e.target.select()}/><button onClick={()=>navigator.clipboard.writeText(output).catch(()=>tell('Select the code and copy it manually.'))}>Copy code</button></label>}
-  {['host','join'].includes(mode)&&<label>Paste your friend’s {mode==='host'?'reply':'invite'} code<textarea value={input} onChange={e=>setInput(e.target.value)}/><button disabled={busy||!input.trim()} onClick={()=>connect(mode==='host'?'accept':'join')}>{mode==='host'?'Connect':'Create reply'}</button></label>}
-  {busy&&<span>Preparing connection…</span>}{['guest','waiting'].includes(mode)&&<span>Keep both tabs open. If connection fails, start again or try another network.</span>}
-  {mode&&<button disabled={busy} onClick={reset}>Start again</button>}</section>:<div className="toolbar"><span>Chatting as {name}</span><button onClick={reset}>Disconnect</button></div>}
+
+  return <main className="workspace"><section className="chat"><header><div><h1>Between Us</h1><p aria-live="polite">{name}</p></div><div><button onClick={async()=>{const {error}=await db.auth.signOut({scope:"local"});if(error)tell(error.message);}}>Log out</button> <button onClick={exportFile}>Export JSON</button> <button onClick={()=>backup.current.click()}>Import JSON</button></div></header>
   {notice&&<div role="status" className="toast">{notice}<button onClick={()=>tell('')}>Dismiss</button></div>}
-  <input className="search-box" aria-label="Search history" placeholder="Search local history" value={query} onChange={e=>search(e.target.value)}/>
+  <input className="search-box" aria-label="Search history" placeholder="Search shared history" value={query} onChange={e=>search(e.target.value)}/>
   <div className="message-list">{messages.filter(m=>(m.text||'GIF').toLowerCase().includes(query.toLowerCase())).map(m=><article key={m.id} className={'message '+(m.outgoing?'own':'theirs')}><div className="sender-name">{m.senderName||'Saved message'}</div><div className={'bubble '+(m.kind==='sticker'?'sticker-bubble':'')}>{m.kind==='gif'?<img className="gif-message" alt="Shared GIF" src={m.media}/>:m.text}</div><small>{new Date(m.createdAt).toLocaleString()}</small></article>)}<div ref={bottom}/></div>
   <footer><div className="media-tools">{['Emoji','Stickers'].map(p=><button key={p} disabled={!online} onClick={()=>pick(picker===p?'':p)}>{p}</button>)}<button disabled={!online} onClick={()=>gif.current.click()}>Upload GIF</button></div>
   {picker&&online&&<div className="media-picker">{(picker==='Emoji'?['😀','😂','❤️','👍','🎉','👋']:['🥳','🤗','💖','🐻','🌈','💐']).map(x=><button key={x} onClick={()=>picker==='Emoji'?write((draft+x).slice(0,10000)):send(x,'sticker')}>{x}</button>)}</div>}
