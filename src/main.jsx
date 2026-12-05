@@ -2,6 +2,7 @@ import {createClient} from '@supabase/supabase-js';
 import React,{useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {parseBackup} from './storage.js';
+import EmojiMenu from './EmojiMenu.jsx';
 import './style.css';
 
 const url=import.meta.env.VITE_SUPABASE_URL, key=import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -100,7 +101,8 @@ function Chat({user}){
   <input className="search-box" aria-label="Search history" placeholder="Search shared history" value={query} onChange={e=>search(e.target.value)}/>
   <div className="message-list">{messages.filter(m=>(m.text||'GIF').toLowerCase().includes(query.toLowerCase())).map(m=><article key={m.id} className={'message '+(m.outgoing?'own':'theirs')}><div className="sender-name">{m.senderName||'Saved message'}</div><div className={'bubble '+(m.kind==='sticker'?'sticker-bubble':'')}>{m.kind==='gif'?<img className="gif-message" alt="Shared GIF" src={m.media}/>:m.text}</div><small>{new Date(m.createdAt).toLocaleString()}</small></article>)}<div ref={bottom}/></div>
   <footer><div className="media-tools">{['Emoji','Stickers'].map(p=><button key={p} disabled={!online} onClick={()=>pick(picker===p?'':p)}>{p}</button>)}<button disabled={!online} onClick={()=>gif.current.click()}>Upload GIF</button></div>
-  {picker&&online&&<div className="media-picker">{(picker==='Emoji'?['😀','😂','❤️','👍','🎉','👋']:['🥳','🤗','💖','🐻','🌈','💐']).map(x=><button key={x} onClick={()=>picker==='Emoji'?write((draft+x).slice(0,10000)):send(x,'sticker')}>{x}</button>)}</div>}
+  {picker==='Emoji'&&online&&<EmojiMenu onSelect={emoji=>write(current=>current.length+emoji.length<=10000?current+emoji:current)}/>}
+  {picker==='Stickers'&&online&&<div className="media-picker">{['🥳','🤗','💖','🐻','🌈','💐'].map(x=><button key={x} onClick={()=>send(x,'sticker')}>{x}</button>)}</div>}
   <form className="composer" onSubmit={e=>{e.preventDefault();send(draft.trim());}}><textarea aria-label="Message" placeholder={online?'Write a message…':'Connect to send messages'} disabled={!online} maxLength={10000} value={draft} onChange={e=>write(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();send(draft.trim());}}}/><button className="primary" disabled={!online||!draft.trim()}>Send</button></form></footer>
   <input hidden type="file" ref={backup} accept=".json" onChange={e=>{importFile(e.target.files[0]);e.target.value='';}}/><input hidden type="file" ref={gif} accept="image/gif" onChange={e=>{sendGif(e.target.files[0]);e.target.value='';}}/></section></main>;
 }
